@@ -4,8 +4,8 @@ node_modules/
 # 构建产物
 dist/
 
-# 数据库文件（含用户数据，不入库）
-server/data.db
+# 数据库文件（含用户数据，不入库；* 覆盖 WAL 模式的 -wal/-shm 附属文件）
+server/data.db*
 
 # 环境变量（含密钥，不入库；示例见 .env.example）
 .env

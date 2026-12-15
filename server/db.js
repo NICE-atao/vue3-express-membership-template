@@ -9,12 +9,23 @@ import { hashPassword } from "./auth.js";
 import { generateReferralCode } from "./referral.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const dbPath = path.join(__dirname, "data.db");
+// 数据库文件路径：默认 server/data.db；可用 DB_PATH 环境变量重定向
+// （用途：多实例部署共享库、测试/模糊测试隔离库）
+const dbPath = process.env.DB_PATH
+  ? path.resolve(process.env.DB_PATH)
+  : path.join(__dirname, "data.db");
 
 export const db = new DatabaseSync(dbPath);
 
 // 启用外键约束
 db.exec("PRAGMA foreign_keys = ON;");
+// ---------- 多实例/多进程并发加固 ----------
+// WAL：写者不阻塞读者，多进程可同时读写同一库文件
+// busy_timeout：写锁冲突时等待而非立刻抛 SQLITE_BUSY
+// synchronous=NORMAL：WAL 模式下兼顾 durability 与性能（断电最多丢最后一次 COMMIT 后的 checkpoint）
+db.exec("PRAGMA journal_mode = WAL;");
+db.exec("PRAGMA busy_timeout = 5000;");
+db.exec("PRAGMA synchronous = NORMAL;");
 
 // ---------- 建表 ----------
 db.exec(`
@@ -296,8 +307,15 @@ if (planCount === 0) {
     }
   };
 
-  insertMany(seedPlans);
-  console.log("[db] 已初始化默认套餐数据");
+  // 多实例同时首启时可能重复种子：唯一约束冲突 = 别的实例已写入，忽略即可
+  try {
+    insertMany(seedPlans);
+    console.log("[db] 已初始化默认套餐数据");
+  } catch (e) {
+    if (/UNIQUE/i.test(e.message)) {
+      console.log("[db] 套餐数据已由其他实例初始化，跳过");
+    } else throw e;
+  }
 }
 
 // ---------- 种子数据：默认管理员账号 ----------
@@ -310,11 +328,17 @@ const adminExists = db
   .get(ADMIN_EMAIL);
 
 if (!adminExists) {
-  db.prepare("INSERT INTO users (email, password_hash, role, status) VALUES (?, ?, 'admin', 'active')").run(
-    ADMIN_EMAIL,
-    hashPassword(ADMIN_PASSWORD)
-  );
-  console.log(`[db] 已创建默认管理员: ${ADMIN_EMAIL}（请尽快修改密码！）`);
+  try {
+    db.prepare("INSERT INTO users (email, password_hash, role, status) VALUES (?, ?, 'admin', 'active')").run(
+      ADMIN_EMAIL,
+      hashPassword(ADMIN_PASSWORD)
+    );
+    console.log(`[db] 已创建默认管理员: ${ADMIN_EMAIL}（请尽快修改密码！）`);
+  } catch (e) {
+    // 多实例同时首启：email UNIQUE 冲突 = 其他实例已创建，忽略
+    if (!/UNIQUE/i.test(e.message)) throw e;
+    console.log("[db] 管理员账号已由其他实例创建，跳过");
+  }
 }
 
 // ---------- 种子数据：默认站点设置 ----------
@@ -335,10 +359,15 @@ for (const [key, value] of Object.entries(defaultSettings)) {
 // ---------- 种子数据：演示优惠券 ----------
 const couponCount = db.prepare("SELECT COUNT(*) AS c FROM coupons").get().c;
 if (couponCount === 0) {
-  db.prepare(
-    "INSERT INTO coupons (code, kind, value, min_amount, max_uses) VALUES (?, ?, ?, ?, ?)"
-  ).run("WELCOME10", "percent", 10, 0, 0);
-  console.log("[db] 已创建演示优惠券: WELCOME10（九折，不限次数）");
+  try {
+    db.prepare(
+      "INSERT INTO coupons (code, kind, value, min_amount, max_uses) VALUES (?, ?, ?, ?, ?)"
+    ).run("WELCOME10", "percent", 10, 0, 0);
+    console.log("[db] 已创建演示优惠券: WELCOME10（九折，不限次数）");
+  } catch (e) {
+    if (!/UNIQUE/i.test(e.message)) throw e;
+    console.log("[db] 演示优惠券已由其他实例创建，跳过");
+  }
 }
 
 console.log("[db] SQLite 已连接:", dbPath);

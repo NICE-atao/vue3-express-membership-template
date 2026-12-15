@@ -19,11 +19,28 @@
 │   ├── index.js               # Express 服务 + 所有路由
 │   ├── db.js                  # SQLite 数据库（内置 node:sqlite）+ 建表 + 种子套餐
 │   ├── auth.js                # 密码哈希(scrypt) + JWT + 鉴权中间件
+│   ├── ratelimit.js           # ★ 限流/登录锁定存储层（内存默认 / Redis 可插拔，多实例共享）
 │   ├── content.js             # ★ 官网内容管理（Hero/FAQ 默认值 + 校验 + 读写）
 │   ├── coupons.js             # ★ 优惠券校验 + 抵扣计算
 │   ├── referral.js            # ★ 邀请码生成 + 返佣比例计算
 │   ├── mailer.js              # ★ 邮件发送（SMTP 可配，未配置时开发模式）
 │   └── data.db                # SQLite 数据文件（自动创建）
+│
+├── tests/                     # ★ 测试套件（详见下方「测试」章节）
+│   ├── run-all.mjs            # 功能回归入口（npm test）
+│   ├── e2e-core.mjs           # 核心业务端到端
+│   ├── e2e-features.mjs       # 功能/安全回归端到端
+│   ├── security-audit.mjs     # ★ 深层攻击模拟（npm run test:security）
+│   ├── fuzz.mjs               # ★ 模糊测试：随机畸形输入轰炸（npm run test:fuzz）
+│   └── redis-store-check.mjs  # ★ Redis 限流存储层验证（npm run test:redis）
+│
+├── deploy/                    # ★ 多实例部署演练（详见 deploy/DEPLOY.md）
+│   ├── DEPLOY.md              # 部署指南（Docker Compose / PM2 两条路线 + HTTPS + 检查清单）
+│   ├── docker-compose.yml     # Nginx + API ×N + Redis 编排
+│   ├── Dockerfile             # API 镜像（非 root + 健康检查）
+│   ├── nginx.conf             # 边缘配置（TLS/静态托管/反代）
+│   ├── api-locations.conf     # /api 反代公共片段（边缘限流 + 真实 IP 传递）
+│   └── ecosystem.config.cjs   # PM2 多实例配置
 │
 └── src/                       # ★ 前端源码
     ├── main.js                # 应用入口
@@ -253,6 +270,7 @@ cd server && npm start
   - **验证码防猜**：同一验证码连续错 5 次自动作废
   - **计时均衡**：登录/注册接口对「账号不存在/已存在」与正常路径返回相同耗时，防邮箱枚举侧信道；忘记密码接口对不存在邮箱施加随机延迟混淆
 - **IP 获取防伪造**：仅在 `TRUST_PROXY=1`（部署于可信反向代理后）时才信任 `X-Forwarded-For`，否则用 TCP 对端地址——防止伪造 IP 绕过限流
+- **限流/锁定存储可插拔**（`server/ratelimit.js`）：默认进程内存；设置 `REDIS_URL` 后切换 Redis 共享计数——多实例部署时配额与账号锁定跨进程一致，攻击者无法靠分散流量绕过；Redis 故障自动回退内存（fail-open，不阻断业务）
 - **CSV 导出防公式注入**：以 `= + - @` 开头的单元格自动加单引号前缀，防 Excel DDE 攻击
 - 验证码回显（devCode）仅在开发模式生效；生产环境（`NODE_ENV=production`）下未配置 `JWT_SECRET` 或**密钥短于 32 位**（弱密钥可被离线爆破）直接拒绝启动
 - 全局兜底限流（300 次/分钟/IP）+ 统一错误处理（不泄露堆栈，4xx 状态码透传）
@@ -286,3 +304,41 @@ npm run test:security   # 82 项主动攻击模拟、4 批次（建议重启后�
 | L–S | 侧信道/污染/耗尽 | 注册接口计时侧信道（邮箱枚举）、登录 timing 侧信道、原型污染载荷、超深嵌套 JSON、HTTP 参数污染、设置项超长值、CSP 头、生产弱密钥拒启 |
 
 另含静态检查：git 历史密钥扫描、依赖漏洞库（OSV）核对。
+
+### 模糊测试（随机畸形输入轰炸）
+
+```bash
+npm run test:fuzz       # 默认 1500 请求 / 并发 8
+FUZZ_REQUESTS=5000 FUZZ_CONCURRENCY=16 npm run test:fuzz   # 加大剂量
+```
+
+与定向攻击模拟不同，这是「无差别乱打」：随机字段类型、畸形 JSON、超长/特殊字符、
+随机路径参数、随机认证头，验证服务在任意输入下**不崩溃、不挂起、不返回 5xx**。
+自带隔离环境（独立端口 + 独立数据库 + 放宽限流），不干扰开发服务器，结束后自动清理。
+曾借此发现并修复：空 body/数组 body 下单 500、数字密码绕过长度校验致 scrypt 崩溃、
+套餐/优惠券字段未类型转换入库等问题（统一 `asStr/asInt/asFiniteNum` 入参加固）。
+
+### Redis 限流存储层验证
+
+```bash
+npm run test:redis      # 10 项断言，内置 RESP mock，无需真实 Redis
+```
+
+验证限流/登录锁定存储层在 Redis 与内存两种实现下的语义一致，以及
+「REDIS_URL 不可达时自动回退内存、服务照常启动」的 fail-open 兜底。
+
+## 部署
+
+生产级**多实例**部署（Nginx TLS/边缘限流 → API ×N → SQLite WAL 共享库 + Redis 共享限流）
+的完整演练指南见 **[deploy/DEPLOY.md](deploy/DEPLOY.md)**，含：
+
+- Docker Compose（推荐）与 PM2 裸机两条路线
+- HTTPS 证书配置（Let's Encrypt / 自签）
+- 多实例下限流为何必须走 Redis、SQLite WAL 的适用边界
+- 上线安全检查清单与数据备份方法
+
+```bash
+# 快速演练（Docker）
+cd deploy && cp ../.env.example .env   # 填写 JWT_SECRET(≥32位)/ADMIN_PASSWORD
+docker compose up -d --build --scale api=3
+```

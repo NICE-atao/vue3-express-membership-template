@@ -10,6 +10,7 @@ import { getHomeContent, setHomeContent } from "./content.js";
 import { checkCoupon, consumeCouponUse } from "./coupons.js";
 import { generateReferralCode, calcCommission, REFERRAL_RATE } from "./referral.js";
 import { sendVerifyCodeEmail, smtpEnabled } from "./mailer.js";
+import { createLimiterStore } from "./ratelimit.js";
 import {
   hashPassword,
   verifyPassword,
@@ -46,27 +47,15 @@ app.use((_req, res, next) => {
   next();
 });
 
-// ---------- 简单限流（内存版） ----------
-// ★ 多实例/生产部署建议换为 Redis 实现（如 express-rate-limit + rate-limit-redis）
-const rateBuckets = new Map();
+// ---------- 限流与账号锁定（可插拔存储） ----------
+// 默认进程内存（零依赖）；设置 REDIS_URL 后改用 Redis——多实例部署时
+// 限流/账号锁定必须跨进程共享，否则攻击者把流量分散到 N 个实例即绕过 N 倍配额。
+// 存储故障自动回退/放行（fail-open）：限流层自身故障绝不允许拖垮主业务。
+const limiter = await createLimiterStore();
 
-// 账号维度登录失败记录（防代理池撞库）。★ 必须有清理机制：
-// 否则攻击者用海量假邮箱撞登录接口 → Map 无限增长 → 内存耗尽（DoS）
-const loginFails = new Map(); // email -> { count, lockedUntil }
-const LOGIN_MAX_FAILS = 10;
-const LOGIN_LOCK_MS = 15 * 60_000;
-const LOGIN_FAILS_MAX_KEYS = 50_000; // 总量上限：超限直接清空（失败安全=暂时解除锁定）
-
-const rateSweep = setInterval(() => {
-  const now = Date.now();
-  for (const [k, v] of rateBuckets) if (v.resetAt <= now) rateBuckets.delete(k);
-  // 清理已过期的登录锁定记录
-  for (const [k, v] of loginFails) {
-    if (v.lockedUntil && v.lockedUntil <= now) loginFails.delete(k);
-  }
-  if (loginFails.size > LOGIN_FAILS_MAX_KEYS) loginFails.clear();
-}, 60_000);
-rateSweep.unref?.();
+// 限流配额缩放系数（默认 1 = 生产配额）。模糊测试可设 RATE_LIMIT_SCALE=100000
+// 放宽全部限流以获得完整接口覆盖；⚠️ 生产环境切勿调大。
+const RATE_LIMIT_SCALE = Math.max(1, parseFloat(process.env.RATE_LIMIT_SCALE) || 1);
 
 // 获取客户端真实 IP。
 // ★ 安全要点：X-Forwarded-For 是客户端可伪造的请求头！只有当服务部署在
@@ -82,27 +71,43 @@ function clientIp(req) {
 }
 
 function rateLimit(windowMs, max, keyPrefix) {
-  return (req, res, next) => {
-    const ip = clientIp(req);
-    const key = `${keyPrefix}:${ip}`;
-    const now = Date.now();
-    let b = rateBuckets.get(key);
-    if (!b || b.resetAt <= now) {
-      b = { count: 0, resetAt: now + windowMs };
-      rateBuckets.set(key, b);
+  const effMax = Math.ceil(max * RATE_LIMIT_SCALE);
+  return async (req, res, next) => {
+    try {
+      const ip = clientIp(req);
+      const r = await limiter.hit(`${keyPrefix}:${ip}`, windowMs, effMax);
+      if (!r.allowed) {
+        res.setHeader(
+          "Retry-After",
+          String(Math.max(1, Math.ceil((r.resetAt - Date.now()) / 1000)))
+        );
+        return res.status(429).json({ error: "操作过于频繁，请稍后再试" });
+      }
+      next();
+    } catch {
+      next(); // 存储故障放行（fail-open），不让限流层拖垮服务
     }
-    b.count++;
-    if (b.count > max) {
-      res.setHeader("Retry-After", String(Math.ceil((b.resetAt - now) / 1000)));
-      return res.status(429).json({ error: "操作过于频繁，请稍后再试" });
-    }
-    next();
   };
 }
 
 // 全局兜底限流：所有 /api 请求（防止未知接口被脚本狂刷/DoS）。
 // 各敏感接口另有更细的专属限流。
 app.use("/api", rateLimit(60_000, 300, "global"));
+
+// ---------- 入参类型加固 ----------
+// node:sqlite 只接受 null/数字/字符串/BigInt/二进制；undefined/对象/数组直接传入会
+// 抛异常 → 500（模糊测试实测发现）。凡 body 派生的值进入 SQL 前必须先经以下转换。
+// scrypt 同样只接受字符串：密码字段必须先做 typeof 校验。
+const asStr = (v, fallback = "") =>
+  typeof v === "string" ? v : v == null ? fallback : String(v);
+const asInt = (v) => {
+  const n = Number(v);
+  return Number.isSafeInteger(n) ? n : null;
+};
+const asFiniteNum = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+};
 
 // ---------- 用户端鉴权 ----------
 // 在 JWT 校验基础上二次查库：
@@ -321,7 +326,8 @@ app.post(
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({ error: "请输入有效的邮箱地址" });
   }
-  if (!password || password.length < 6 || password.length > 128) {
+  // typeof 拦截：数字/对象没有 .length 或 length 为 undefined，会绕过长度校验进入 scrypt 导致崩溃
+  if (typeof password !== "string" || password.length < 6 || password.length > 128) {
     return res.status(400).json({ error: "密码需为 6-128 位" });
   }
 
@@ -374,34 +380,39 @@ app.post(
 );
 
 // 登录
-// 账号维度失败锁定逻辑见顶部 loginFails（含内存清理）：
+// 账号维度失败锁定由 limiter 存储层实现（内存/Redis 可切换，见 ratelimit.js）：
 // 同一邮箱连续失败 10 次锁 15 分钟，防止代理池对单一账号无限撞库。
 // 注：仅对「真实存在的账号」计数，避免攻击者用错误密码锁死任意输入来 DoS。
 
-function loginLocked(email) {
-  const rec = loginFails.get(email);
-  if (!rec) return false;
-  if (rec.lockedUntil && rec.lockedUntil > Date.now()) return true;
-  if (rec.lockedUntil && rec.lockedUntil <= Date.now()) {
-    loginFails.delete(email); // 锁定过期，重置
-  }
-  return false;
-}
-
-function loginFail(email) {
-  const rec = loginFails.get(email) || { count: 0, lockedUntil: 0 };
-  rec.count++;
-  if (rec.count >= LOGIN_MAX_FAILS) {
-    rec.lockedUntil = Date.now() + LOGIN_LOCK_MS;
-    rec.count = 0;
-  }
-  loginFails.set(email, rec);
-}
+// 锁定存储故障时 fail-open（视为未锁定）：Redis 故障不应阻断正常登录
+const safeLimiter = {
+  locked: async (email) => {
+    try {
+      return await limiter.loginLocked(email);
+    } catch {
+      return false;
+    }
+  },
+  fail: async (email) => {
+    try {
+      await limiter.loginFail(email);
+    } catch {
+      /* ignore */
+    }
+  },
+  reset: async (email) => {
+    try {
+      await limiter.loginReset(email);
+    } catch {
+      /* ignore */
+    }
+  },
+};
 
 app.post(
   "/api/auth/login",
   rateLimit(15 * 60_000, 30, "login"),
-  (req, res) => {
+  async (req, res) => {
   const { email, password } = req.body || {};
 
   if (!email || !password) {
@@ -412,7 +423,7 @@ app.post(
   }
 
   const emailKey = normEmail(email);
-  if (loginLocked(emailKey)) {
+  if (await safeLimiter.locked(emailKey)) {
     logAudit(req, "auth.login_locked", emailKey, null, emailKey);
     return res
       .status(429)
@@ -433,7 +444,7 @@ app.post(
     return res.status(401).json({ error: "邮箱或密码错误" });
   }
   if (!verifyPassword(password, row.password_hash)) {
-    loginFail(emailKey);
+    await safeLimiter.fail(emailKey);
     logAudit(req, "auth.login_failed", email, null, email);
     return res.status(401).json({ error: "邮箱或密码错误" });
   }
@@ -441,7 +452,7 @@ app.post(
     return res.status(403).json({ error: "账号已被禁用，请联系客服" });
   }
 
-  loginFails.delete(emailKey); // 登录成功，清零失败计数
+  await safeLimiter.reset(emailKey); // 登录成功，清零失败计数
 
   const user = { id: row.id, email: row.email, role: row.role, tokenVersion: row.token_version ?? 0 };
   const token = signToken(user);
@@ -456,7 +467,7 @@ app.post(
 app.post("/api/auth/change-password", requireAuth, (req, res) => {
   const { currentPassword, newPassword } = req.body || {};
 
-  if (!newPassword || newPassword.length < 6 || newPassword.length > 128) {
+  if (typeof newPassword !== "string" || newPassword.length < 6 || newPassword.length > 128) {
     return res.status(400).json({ error: "新密码需为 6-128 位" });
   }
 
@@ -527,7 +538,7 @@ app.post(
     const { code, newPassword } = req.body || {};
     const email = normEmail(req.body?.email);
 
-    if (!newPassword || newPassword.length < 6 || newPassword.length > 128) {
+    if (typeof newPassword !== "string" || newPassword.length < 6 || newPassword.length > 128) {
       return res.status(400).json({ error: "新密码需为 6-128 位" });
     }
 
@@ -602,7 +613,9 @@ app.post(
   requireAuth,
   rateLimit(15 * 60_000, 30, "couponcheck"),
   (req, res) => {
-  const { code, planId } = req.body || {};
+  const { code, planId: rawPlanId } = req.body || {};
+  const planId = asInt(rawPlanId);
+  if (planId == null) return res.status(400).json({ error: "套餐参数无效" });
   const plan = db.prepare("SELECT * FROM plans WHERE id = ? AND active = 1").get(planId);
   if (!plan) return res.status(404).json({ error: "套餐不存在" });
 
@@ -624,7 +637,11 @@ app.post(
   requireAuth,
   rateLimit(60 * 60_000, 60, "ordercreate"),
   (req, res) => {
-  const { planId, couponCode } = req.body || {};
+  const { planId: rawPlanId, couponCode } = req.body || {};
+  const planId = asInt(rawPlanId);
+  if (planId == null) {
+    return res.status(400).json({ error: "套餐参数无效" });
+  }
 
   const plan = db.prepare("SELECT * FROM plans WHERE id = ? AND active = 1").get(planId);
   if (!plan) {
@@ -986,7 +1003,8 @@ app.get("/api/admin/plans", requireAdmin, (_req, res) => {
 app.post("/api/admin/plans", requireAdmin, (req, res) => {
   const { name, price, period, durationDays, desc, features, featured, badge } = req.body || {};
 
-  if (!name || price == null || isNaN(Number(price))) {
+  const priceNum = asFiniteNum(price);
+  if (!asStr(name).trim() || priceNum == null) {
     return res.status(400).json({ error: "请填写套餐名称和有效价格" });
   }
 
@@ -996,17 +1014,17 @@ app.post("/api/admin/plans", requireAdmin, (req, res) => {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`
     )
     .run(
-      String(name),
-      Number(price),
-      period || "/ 每月",
+      asStr(name).trim(),
+      priceNum,
+      asStr(period).trim() || "/ 每月",
       Math.max(1, parseInt(durationDays, 10) || 30),
-      desc || "",
+      asStr(desc),
       JSON.stringify(Array.isArray(features) ? features : []),
       featured ? 1 : 0,
-      badge || ""
+      asStr(badge)
     );
 
-  logAudit(req, "admin.plan.create", String(name), { price: Number(price) });
+  logAudit(req, "admin.plan.create", asStr(name).trim(), { price: priceNum });
   res.status(201).json({ ok: true, id: Number(result.lastInsertRowid) });
 });
 
@@ -1017,23 +1035,30 @@ app.put("/api/admin/plans/:id", requireAdmin, (req, res) => {
 
   const { name, price, period, durationDays, desc, features, featured, badge, active } = req.body || {};
 
+  // 类型加固：name/price 必填且合法；其余字段统一转换，杜绝对象/undefined 进入 SQL
+  const priceNum = asFiniteNum(price);
+  const nameClean = asStr(name).trim();
+  if (!nameClean || priceNum == null) {
+    return res.status(400).json({ error: "请填写套餐名称和有效价格" });
+  }
+
   db.prepare(
     `UPDATE plans SET name = ?, price = ?, period = ?, duration_days = ?, desc = ?, features = ?, featured = ?, badge = ?, active = ?
      WHERE id = ?`
   ).run(
-    name,
-    Number(price),
-    period || "/ 每月",
+    nameClean,
+    priceNum,
+    asStr(period).trim() || "/ 每月",
     Math.max(1, parseInt(durationDays, 10) || 30),
-    desc || "",
+    asStr(desc),
     JSON.stringify(Array.isArray(features) ? features : []),
     featured ? 1 : 0,
-    badge || "",
+    asStr(badge),
     active === false ? 0 : 1,
     id
   );
 
-  logAudit(req, "admin.plan.update", `plan#${id}`, { name });
+  logAudit(req, "admin.plan.update", `plan#${id}`, { name: nameClean });
   res.json({ ok: true });
 });
 
@@ -1195,7 +1220,7 @@ app.post("/api/admin/coupons", requireAdmin, (req, res) => {
       numValue,
       Number(minAmount) || 0,
       Math.max(0, parseInt(maxUses, 10) || 0),
-      expiresAt || null
+      typeof expiresAt === "string" && expiresAt.trim() ? expiresAt.trim() : null
     );
 
   logAudit(req, "admin.coupon.create", cleanCode, { kind, value: numValue });
@@ -1235,7 +1260,8 @@ app.put("/api/admin/coupons/:id", requireAdmin, (req, res) => {
   }
   if (expiresAt !== undefined) {
     updates.push("expires_at = ?");
-    params.push(expiresAt || null);
+    // 类型加固：仅接受非空字符串，其余值（对象/数字等）一律视为「永久」
+    params.push(typeof expiresAt === "string" && expiresAt.trim() ? expiresAt.trim() : null);
   }
   if (active !== undefined) {
     updates.push("active = ?");
