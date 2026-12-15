@@ -140,6 +140,74 @@ export async function run() {
   const badType = await fetch(base + "/api/admin/export/nope", { headers: AH });
   ok("未知导出类型 404", badType.status === 404);
 
+  // ===== 安全加固回归测试 =====
+
+  // 1. 验证码暴力破解防护：连续错 5 次 → 验证码作废（即使答对也不行）
+  const bfEmail = `bf_${Date.now().toString(36)}${Math.floor(Math.random() * 1e4)}@test.com`;
+  const bfSend = await fetch(base + "/api/auth/send-code", {
+    method: "POST", headers: J, body: JSON.stringify({ email: bfEmail }),
+  }).then((r) => r.json());
+  let lastBfErr = "";
+  for (let i = 0; i < 5; i++) {
+    const r = await fetch(base + "/api/auth/register", {
+      method: "POST", headers: J,
+      body: JSON.stringify({ email: bfEmail, password: "password123", code: "000000" }),
+    });
+    lastBfErr = (await r.json()).error || "";
+  }
+  ok("验证码错 5 次后作废", lastBfErr.includes("失效"), lastBfErr);
+  const bfRight = await fetch(base + "/api/auth/register", {
+    method: "POST", headers: J,
+    body: JSON.stringify({ email: bfEmail, password: "password123", code: bfSend.devCode }),
+  });
+  ok("作废后正确验证码也不可用", bfRight.status === 400);
+
+  // 2. 修改密码后旧 token 立即失效（防被盗 token 继续使用）
+  const V = await registerFresh("tokV");
+  const vLogin = await fetch(base + "/api/auth/login", {
+    method: "POST", headers: J,
+    body: JSON.stringify({ email: V.email, password: "password123" }),
+  }).then((r) => r.json());
+  const vHdr = { Authorization: "Bearer " + vLogin.token, ...J };
+  const vBefore = await fetch(base + "/api/auth/me", { headers: vHdr });
+  ok("改密前 token 有效", vBefore.ok);
+  await fetch(base + "/api/auth/change-password", {
+    method: "POST", headers: vHdr,
+    body: JSON.stringify({ currentPassword: "password123", newPassword: "brandnew123" }),
+  });
+  const vAfter = await fetch(base + "/api/auth/me", { headers: vHdr });
+  ok("改密后旧 token 立即失效 401", vAfter.status === 401);
+  const vRelogin = await fetch(base + "/api/auth/login", {
+    method: "POST", headers: J,
+    body: JSON.stringify({ email: V.email, password: "brandnew123" }),
+  }).then((r) => r.json());
+  ok("新密码可登录", !!vRelogin.token);
+
+  // 3. CSV 公式注入防护：以 = 开头的单元格应被加前缀中和
+  // （用改密后新登录的 token 建一个标题以 = 开头的工单）
+  const vHdr2 = { Authorization: "Bearer " + vRelogin.token, ...J };
+  await fetch(base + "/api/tickets", {
+    method: "POST", headers: vHdr2,
+    body: JSON.stringify({ subject: "=1+1 公式注入测试", body: "检测 CSV 转义" }),
+  });
+  const csvRes = await fetch(base + "/api/admin/export/tickets", { headers: AH });
+  const csvText = await csvRes.text();
+  ok("CSV 公式注入已中和", csvText.includes("'=1+1"), "应以单引号前缀开头");
+
+  // 4. 账号维度失败锁定：同一账号连错 10 次 → 即使密码正确也临时锁定
+  const W = await registerFresh("lockW");
+  for (let i = 0; i < 10; i++) {
+    await fetch(base + "/api/auth/login", {
+      method: "POST", headers: J,
+      body: JSON.stringify({ email: W.email, password: "wrong-password" }),
+    });
+  }
+  const wLock = await fetch(base + "/api/auth/login", {
+    method: "POST", headers: J,
+    body: JSON.stringify({ email: W.email, password: "password123" }), // 正确密码也应被锁
+  });
+  ok("账号连错 10 次后锁定", wLock.status === 429, `status=${wLock.status}`);
+
   // ===== 限流（放最后，避免影响其他用例） =====
   let got429 = false;
   for (let i = 0; i < 40; i++) {

@@ -164,6 +164,18 @@ if (!userCols.includes("referred_by")) {
   db.exec("ALTER TABLE users ADD COLUMN referred_by INTEGER");
   console.log("[db] 迁移：users 表新增 referred_by 字段");
 }
+// token 版本号：修改/重置密码后 +1，使所有旧 JWT 立即失效
+if (!userCols.includes("token_version")) {
+  db.exec("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0");
+  console.log("[db] 迁移：users 表新增 token_version 字段");
+}
+
+// 验证码错误尝试计数（防爆破）
+const codeCols = db.prepare("PRAGMA table_info(email_codes)").all().map((c) => c.name);
+if (!codeCols.includes("attempts")) {
+  db.exec("ALTER TABLE email_codes ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
+  console.log("[db] 迁移：email_codes 表新增 attempts 字段");
+}
 
 const orderCols = db.prepare("PRAGMA table_info(orders)").all().map((c) => c.name);
 if (!orderCols.includes("discount_amount")) {

@@ -16,6 +16,7 @@ import {
   signToken,
   verifyToken,
   requireAuth as requireAuthBase,
+  DUMMY_HASH,
 } from "./auth.js";
 
 const app = express();
@@ -52,12 +53,22 @@ const rateSweep = setInterval(() => {
 }, 60_000);
 rateSweep.unref?.();
 
+// 获取客户端真实 IP。
+// ★ 安全要点：X-Forwarded-For 是客户端可伪造的请求头！只有当服务部署在
+//   可信反向代理（Nginx 等）之后、且设置 TRUST_PROXY=1 时才信任该头，
+//   否则一律使用 TCP 连接的对端地址——防止攻击者伪造 IP 绕过限流。
+const TRUST_PROXY = process.env.TRUST_PROXY === "1";
+function clientIp(req) {
+  if (TRUST_PROXY) {
+    const xff = req.headers["x-forwarded-for"];
+    if (xff) return String(xff).split(",")[0].trim();
+  }
+  return req.socket?.remoteAddress || "unknown";
+}
+
 function rateLimit(windowMs, max, keyPrefix) {
   return (req, res, next) => {
-    const ip =
-      req.headers["x-forwarded-for"]?.split(",")[0]?.trim() ||
-      req.socket.remoteAddress ||
-      "unknown";
+    const ip = clientIp(req);
     const key = `${keyPrefix}:${ip}`;
     const now = Date.now();
     let b = rateBuckets.get(key);
@@ -74,16 +85,25 @@ function rateLimit(windowMs, max, keyPrefix) {
   };
 }
 
+// 全局兜底限流：所有 /api 请求（防止未知接口被脚本狂刷/DoS）。
+// 各敏感接口另有更细的专属限流。
+app.use("/api", rateLimit(60_000, 300, "global"));
+
 // ---------- 用户端鉴权 ----------
-// 在 JWT 校验基础上二次查库：被禁用/删除的用户立即掉权（不必等 token 过期）
+// 在 JWT 校验基础上二次查库：
+// 1. 被禁用/删除的用户立即掉权（不必等 token 过期）
+// 2. token 版本号不匹配（密码已被修改/重置）→ 旧 token 立即失效
 function requireAuth(req, res, next) {
   requireAuthBase(req, res, () => {
     const row = db
-      .prepare("SELECT id, email, role, status FROM users WHERE id = ?")
+      .prepare("SELECT id, email, role, status, token_version FROM users WHERE id = ?")
       .get(req.user.id);
     if (!row) return res.status(401).json({ error: "用户不存在" });
     if (row.status !== "active") {
       return res.status(403).json({ error: "账号已被禁用" });
+    }
+    if ((req.user.ver ?? 0) !== (row.token_version ?? 0)) {
+      return res.status(401).json({ error: "密码已变更，请重新登录" });
     }
     req.user.email = row.email;
     req.user.role = row.role;
@@ -121,10 +141,7 @@ function mapPlan(r) {
  */
 function logAudit(req, action, target = "", detail = null, actorEmail = null) {
   try {
-    const ip =
-      req.headers?.["x-forwarded-for"]?.split(",")[0]?.trim() ||
-      req.socket?.remoteAddress ||
-      "";
+    const ip = clientIp(req);
     db.prepare(
       `INSERT INTO audit_logs (actor_id, actor_email, action, target, detail, ip)
        VALUES (?, ?, ?, ?, ?, ?)`
@@ -153,12 +170,15 @@ function requireAdmin(req, res, next) {
 
   // 从数据库读取实时角色与状态（防止角色变更后 JWT 仍生效）
   const user = db
-    .prepare("SELECT id, email, role, status FROM users WHERE id = ?")
+    .prepare("SELECT id, email, role, status, token_version FROM users WHERE id = ?")
     .get(payload.id);
 
   if (!user) return res.status(401).json({ error: "用户不存在" });
   if (user.status !== "active") return res.status(403).json({ error: "账号已被禁用" });
   if (user.role !== "admin") return res.status(403).json({ error: "需要管理员权限" });
+  if ((payload.ver ?? 0) !== (user.token_version ?? 0)) {
+    return res.status(401).json({ error: "密码已变更，请重新登录" });
+  }
 
   req.user = user;
   next();
@@ -177,6 +197,10 @@ app.get("/api/health", (_req, res) => {
 const CODE_TTL_MS = 10 * 60 * 1000; // 10 分钟
 const CODE_COOLDOWN_MS = 60 * 1000; // 同一邮箱 60 秒内不可重发
 const EMAIL_CODE_REQUIRED = process.env.EMAIL_CODE_DISABLED !== "1"; // 可用环境变量关闭
+
+// ★ 安全开关：「开发模式验证码回显」仅在【未配置 SMTP 且非生产环境】时开启。
+//   否则生产环境一旦漏配 SMTP，攻击者可通过接口直接拿到任意账号的重置验证码。
+const DEV_CODE_ALLOWED = !smtpEnabled && process.env.NODE_ENV !== "production";
 
 // 发送注册验证码
 app.post(
@@ -225,13 +249,14 @@ app.post(
   res.json({
     ok: true,
     message: sent ? "验证码已发送至邮箱" : "验证码已生成（开发模式）",
-    // 开发模式（未配置 SMTP）下直接返回验证码，方便本地调试；生产配置 SMTP 后此字段为空
-    devCode: sent ? undefined : code,
+    // 仅开发模式回显验证码；生产环境此字段恒为空
+    devCode: sent || !DEV_CODE_ALLOWED ? undefined : code,
   });
   }
 );
 
-// 校验验证码（消费型：验证通过即作废）
+// 校验验证码（消费型：验证通过即作废；连续错误 5 次自动作废，防爆破）
+const CODE_MAX_ATTEMPTS = 5;
 function consumeEmailCode(email, code, purpose = "register") {
   const row = db
     .prepare(
@@ -242,9 +267,21 @@ function consumeEmailCode(email, code, purpose = "register") {
     .get(email, purpose);
 
   if (!row) return { ok: false, error: "请先获取验证码" };
+
   if (row.code !== String(code || "").trim()) {
+    // 错误尝试计数；达到上限直接作废该验证码
+    const attempts = (row.attempts ?? 0) + 1;
+    if (attempts >= CODE_MAX_ATTEMPTS) {
+      db.prepare("UPDATE email_codes SET consumed = 1, attempts = ? WHERE id = ?").run(
+        attempts,
+        row.id
+      );
+      return { ok: false, error: "错误次数过多，验证码已失效，请重新获取" };
+    }
+    db.prepare("UPDATE email_codes SET attempts = ? WHERE id = ?").run(attempts, row.id);
     return { ok: false, error: "验证码错误" };
   }
+
   const expires = new Date(row.expires_at.replace(" ", "T") + "Z").getTime();
   if (Date.now() > expires) {
     return { ok: false, error: "验证码已过期，请重新获取" };
@@ -263,8 +300,8 @@ app.post(
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({ error: "请输入有效的邮箱地址" });
   }
-  if (!password || password.length < 6) {
-    return res.status(400).json({ error: "密码至少 6 位" });
+  if (!password || password.length < 6 || password.length > 128) {
+    return res.status(400).json({ error: "密码需为 6-128 位" });
   }
 
   // 验证码校验（可用 EMAIL_CODE_DISABLED=1 关闭）
@@ -313,6 +350,33 @@ app.post(
 );
 
 // 登录
+// 账号维度失败锁定：同一邮箱连续失败 10 次锁 15 分钟，
+// 防止攻击者用代理池（大量不同 IP）对单一账号无限撞库。
+// 注：仅对「真实存在的账号」计数，避免攻击者用错误密码锁死任意输入来 DoS。
+const loginFails = new Map(); // email -> { count, lockedUntil }
+const LOGIN_MAX_FAILS = 10;
+const LOGIN_LOCK_MS = 15 * 60_000;
+
+function loginLocked(email) {
+  const rec = loginFails.get(email);
+  if (!rec) return false;
+  if (rec.lockedUntil && rec.lockedUntil > Date.now()) return true;
+  if (rec.lockedUntil && rec.lockedUntil <= Date.now()) {
+    loginFails.delete(email); // 锁定过期，重置
+  }
+  return false;
+}
+
+function loginFail(email) {
+  const rec = loginFails.get(email) || { count: 0, lockedUntil: 0 };
+  rec.count++;
+  if (rec.count >= LOGIN_MAX_FAILS) {
+    rec.lockedUntil = Date.now() + LOGIN_LOCK_MS;
+    rec.count = 0;
+  }
+  loginFails.set(email, rec);
+}
+
 app.post(
   "/api/auth/login",
   rateLimit(15 * 60_000, 30, "login"),
@@ -322,12 +386,31 @@ app.post(
   if (!email || !password) {
     return res.status(400).json({ error: "请输入邮箱和密码" });
   }
+  if (typeof password !== "string" || password.length > 128) {
+    return res.status(400).json({ error: "密码长度不合法" });
+  }
+
+  const emailKey = String(email).toLowerCase().trim();
+  if (loginLocked(emailKey)) {
+    logAudit(req, "auth.login_locked", emailKey, null, emailKey);
+    return res
+      .status(429)
+      .json({ error: "该账号失败次数过多，已被临时锁定，请 15 分钟后再试" });
+  }
 
   const row = db
-    .prepare("SELECT id, email, password_hash, role, status FROM users WHERE email = ?")
+    .prepare("SELECT id, email, password_hash, role, status, token_version FROM users WHERE email = ?")
     .get(email);
 
-  if (!row || !verifyPassword(password, row.password_hash)) {
+  if (!row) {
+    // 计时均衡：用户不存在时也执行一次等价的 scrypt 校验，
+    // 防止通过响应时间差枚举已注册邮箱
+    verifyPassword(String(password), DUMMY_HASH);
+    logAudit(req, "auth.login_failed", email, null, email);
+    return res.status(401).json({ error: "邮箱或密码错误" });
+  }
+  if (!verifyPassword(password, row.password_hash)) {
+    loginFail(emailKey);
     logAudit(req, "auth.login_failed", email, null, email);
     return res.status(401).json({ error: "邮箱或密码错误" });
   }
@@ -335,7 +418,9 @@ app.post(
     return res.status(403).json({ error: "账号已被禁用，请联系客服" });
   }
 
-  const user = { id: row.id, email: row.email, role: row.role };
+  loginFails.delete(emailKey); // 登录成功，清零失败计数
+
+  const user = { id: row.id, email: row.email, role: row.role, tokenVersion: row.token_version ?? 0 };
   const token = signToken(user);
 
   logAudit(req, "auth.login", email, null, email);
@@ -348,8 +433,8 @@ app.post(
 app.post("/api/auth/change-password", requireAuth, (req, res) => {
   const { currentPassword, newPassword } = req.body || {};
 
-  if (!newPassword || newPassword.length < 6) {
-    return res.status(400).json({ error: "新密码至少 6 位" });
+  if (!newPassword || newPassword.length < 6 || newPassword.length > 128) {
+    return res.status(400).json({ error: "新密码需为 6-128 位" });
   }
 
   const row = db
@@ -359,13 +444,13 @@ app.post("/api/auth/change-password", requireAuth, (req, res) => {
     return res.status(400).json({ error: "当前密码错误" });
   }
 
-  db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(
-    hashPassword(newPassword),
-    req.user.id
-  );
+  // token_version +1：所有已签发的旧 JWT（含被盗用的）立即失效
+  db.prepare(
+    "UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?"
+  ).run(hashPassword(newPassword), req.user.id);
 
   logAudit(req, "auth.change_password");
-  res.json({ ok: true, message: "密码已修改" });
+  res.json({ ok: true, message: "密码已修改，请重新登录" });
 });
 
 // 忘记密码：发送重置验证码（防枚举：无论邮箱是否存在都返回成功）
@@ -396,7 +481,7 @@ app.post(
       } catch (e) {
         console.error("[mail] 发送失败:", e.message);
       }
-      if (!smtpEnabled) devCode = code; // 开发模式：直接返回验证码
+      if (DEV_CODE_ALLOWED) devCode = code; // 仅开发模式回显
       logAudit(req, "auth.forgot_code", email, null, email);
     }
 
@@ -415,8 +500,8 @@ app.post(
   (req, res) => {
     const { email, code, newPassword } = req.body || {};
 
-    if (!newPassword || newPassword.length < 6) {
-      return res.status(400).json({ error: "新密码至少 6 位" });
+    if (!newPassword || newPassword.length < 6 || newPassword.length > 128) {
+      return res.status(400).json({ error: "新密码需为 6-128 位" });
     }
 
     const check = consumeEmailCode(email, code, "reset");
@@ -425,10 +510,10 @@ app.post(
     const row = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
     if (!row) return res.status(400).json({ error: "重置失败，请重新操作" });
 
-    db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(
-      hashPassword(newPassword),
-      row.id
-    );
+    // token_version +1：重置密码后所有旧 token（可能正被攻击者持有）全部失效
+    db.prepare(
+      "UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?"
+    ).run(hashPassword(newPassword), row.id);
 
     logAudit(req, "auth.reset_password", email, null, email);
     res.json({ ok: true, message: "密码已重置，请登录" });
@@ -1265,7 +1350,11 @@ app.get("/api/tickets/:id", requireAuth, (req, res) => {
   });
 });
 
-app.post("/api/tickets/:id/reply", requireAuth, (req, res) => {
+app.post(
+  "/api/tickets/:id/reply",
+  requireAuth,
+  rateLimit(60 * 60_000, 30, "ticketreply"),
+  (req, res) => {
   const id = Number(req.params.id);
   const cleanBody = String((req.body || {}).body || "").trim().slice(0, 2000);
   if (!cleanBody) return res.status(400).json({ error: "请输入回复内容" });
@@ -1284,7 +1373,8 @@ app.post("/api/tickets/:id/reply", requireAuth, (req, res) => {
   db.prepare("UPDATE tickets SET updated_at = datetime('now') WHERE id = ?").run(id);
 
   res.json({ ok: true });
-});
+  }
+);
 
 // ========== 管理员：工单管理 ==========
 
@@ -1452,7 +1542,10 @@ app.get("/api/admin/audit-logs", requireAdmin, (req, res) => {
 
 function csvEscape(v) {
   if (v === null || v === undefined) return "";
-  const s = String(v);
+  let s = String(v);
+  // ★ 防 CSV 公式注入：以 = + - @ 或制表符/回车开头的单元格在 Excel 中会被
+  //   当作公式执行（DDE 攻击可致任意命令执行）。加单引号前缀强制按文本处理。
+  if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
   return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
 }
 
@@ -1550,8 +1643,33 @@ app.get("/api/admin/export/:type", requireAdmin, (req, res) => {
   res.send(csv);
 });
 
+// ---------- 404 与全局错误处理 ----------
+// /api 下未匹配的路由返回 JSON（而非 Express 默认 HTML 页）
+app.use("/api", (_req, res) => {
+  res.status(404).json({ error: "接口不存在" });
+});
+
+// 全局错误兜底：
+// - 永远不向客户端返回错误堆栈/内部细节（防止信息泄露）
+// - 详细信息只写入服务端日志
+// eslint-disable-next-line no-unused-vars
+app.use((err, _req, res, _next) => {
+  console.error("[error]", err);
+  if (res.headersSent) return;
+  res.status(500).json({ error: "服务器内部错误，请稍后再试" });
+});
+
 // ---------- 启动 ----------
 app.listen(PORT, () => {
   console.log(`[server] 精靈學院 API 已启动: http://localhost:${PORT}`);
   console.log(`[server] 健康检查: http://localhost:${PORT}/api/health`);
+
+  // 启动安全检查提示
+  if (process.env.NODE_ENV !== "production") {
+    console.warn("[安全] 当前为开发模式。生产部署前请设置 NODE_ENV=production 并配置以下项：");
+    console.warn("       JWT_SECRET（必配，否则拒绝启动）/ CORS_ORIGIN / SMTP 发信");
+  }
+  if (!smtpEnabled) {
+    console.warn("[mail] 未配置 SMTP：验证码仅在开发模式下回显到接口响应，生产环境必须配置 SMTP。");
+  }
 });

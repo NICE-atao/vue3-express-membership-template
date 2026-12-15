@@ -380,6 +380,11 @@ async function changePassword() {
     pwMsgType.value = "success";
     pwMessage.value = res.message || "密码已修改";
     pwForm.value = { current: "", next: "", confirm: "" };
+    // 改密后服务端已使所有旧 token 失效，稍作提示后跳转登录页重新登录
+    setTimeout(() => {
+      logout();
+      router.push("/login");
+    }, 1200);
   } catch (e) {
     pwMsgType.value = "error";
     pwMessage.value = e.message;
