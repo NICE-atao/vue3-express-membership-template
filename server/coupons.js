@@ -46,3 +46,20 @@ export function checkCoupon(code, planPrice) {
 export function incrementCouponUse(code) {
   db.prepare("UPDATE coupons SET used_count = used_count + 1 WHERE code = ?").run(code);
 }
+
+/**
+ * ★ 支付阶段原子性占用券名额（防「创建-支付窗口」滥用）。
+ * 条件更新：仅当券仍有效且未满次数时 +1，返回是否成功。
+ * 单条 UPDATE 在 SQLite 内原子执行，并发/连续下单都无法超用。
+ */
+export function consumeCouponUse(code) {
+  const result = db
+    .prepare(
+      `UPDATE coupons SET used_count = used_count + 1
+       WHERE code = ? AND active = 1
+         AND (max_uses = 0 OR used_count < max_uses)
+         AND (expires_at IS NULL OR expires_at > datetime('now'))`
+    )
+    .run(String(code || "").trim().toUpperCase());
+  return result.changes === 1;
+}

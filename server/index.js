@@ -7,7 +7,7 @@ import cors from "cors";
 import crypto from "node:crypto";
 import { db } from "./db.js";
 import { getHomeContent, setHomeContent } from "./content.js";
-import { checkCoupon, incrementCouponUse } from "./coupons.js";
+import { checkCoupon, consumeCouponUse } from "./coupons.js";
 import { generateReferralCode, calcCommission, REFERRAL_RATE } from "./referral.js";
 import { sendVerifyCodeEmail, smtpEnabled } from "./mailer.js";
 import {
@@ -113,6 +113,10 @@ function requireAuth(req, res, next) {
 
 // ---------- 工具函数 ----------
 
+// 邮箱统一小写规范化：防止 "Foo@a.com" / "foo@a.com" 注册出两个账号
+// （大小写变体刷新手券、刷邀请关系等）
+const normEmail = (e) => String(e || "").trim().toLowerCase();
+
 // 将数据库 plan 行映射为前端友好的对象
 function mapPlan(r) {
   return {
@@ -207,7 +211,8 @@ app.post(
   "/api/auth/send-code",
   rateLimit(15 * 60_000, 15, "sendcode"),
   async (req, res) => {
-  const { email } = req.body || {};
+  const { email: rawEmail } = req.body || {};
+  const email = normEmail(rawEmail);
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({ error: "请输入有效的邮箱地址" });
   }
@@ -295,7 +300,8 @@ app.post(
   "/api/auth/register",
   rateLimit(60 * 60_000, 30, "register"),
   (req, res) => {
-  const { email, password, ref, code } = req.body || {};
+  const { email: rawEmail, password, ref, code } = req.body || {};
+  const email = normEmail(rawEmail);
 
   if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     return res.status(400).json({ error: "请输入有效的邮箱地址" });
@@ -390,7 +396,7 @@ app.post(
     return res.status(400).json({ error: "密码长度不合法" });
   }
 
-  const emailKey = String(email).toLowerCase().trim();
+  const emailKey = normEmail(email);
   if (loginLocked(emailKey)) {
     logAudit(req, "auth.login_locked", emailKey, null, emailKey);
     return res
@@ -398,9 +404,11 @@ app.post(
       .json({ error: "该账号失败次数过多，已被临时锁定，请 15 分钟后再试" });
   }
 
-  const row = db
-    .prepare("SELECT id, email, password_hash, role, status, token_version FROM users WHERE email = ?")
-    .get(email);
+  const q = "SELECT id, email, password_hash, role, status, token_version FROM users WHERE email = ?";
+  let row = db.prepare(q).get(emailKey);
+  if (!row && String(email) !== emailKey) {
+    row = db.prepare(q).get(String(email)); // 兼容规范化之前注册的历史大小写数据
+  }
 
   if (!row) {
     // 计时均衡：用户不存在时也执行一次等价的 scrypt 校验，
@@ -458,7 +466,7 @@ app.post(
   "/api/auth/forgot-code",
   rateLimit(15 * 60_000, 10, "forgotcode"),
   async (req, res) => {
-    const { email } = req.body || {};
+    const email = normEmail(req.body?.email);
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       return res.status(400).json({ error: "请输入有效的邮箱地址" });
     }
@@ -498,7 +506,8 @@ app.post(
   "/api/auth/reset-password",
   rateLimit(15 * 60_000, 30, "resetpw"),
   (req, res) => {
-    const { email, code, newPassword } = req.body || {};
+    const { code, newPassword } = req.body || {};
+    const email = normEmail(req.body?.email);
 
     if (!newPassword || newPassword.length < 6 || newPassword.length > 128) {
       return res.status(400).json({ error: "新密码需为 6-128 位" });
@@ -719,9 +728,18 @@ app.post("/api/orders/:id/pay", requireAuth, (req, res) => {
       "UPDATE orders SET status = 'paid', paid_at = datetime('now'), expires_at = ? WHERE id = ?"
     ).run(expiresAt, orderId);
 
-    // 优惠券使用次数 +1
+    // 优惠券名额原子占用：支付时重新校验（防「下单后券停用/次数用完」仍享折扣）
     if (order.coupon_code) {
-      incrementCouponUse(order.coupon_code);
+      const consumed = consumeCouponUse(order.coupon_code);
+      if (!consumed) {
+        db.exec("ROLLBACK");
+        logAudit(req, "order.pay_rejected_coupon", `#${orderId}`, {
+          coupon: order.coupon_code,
+        });
+        return res
+          .status(400)
+          .json({ error: "优惠券已失效或次数已用完，订单无法以该优惠支付，请联系客服" });
+      }
     }
 
     // 邀请返佣：实付金额 × 比例，记入邀请人佣金（每单仅一次）
@@ -1650,13 +1668,19 @@ app.use("/api", (_req, res) => {
 });
 
 // 全局错误兜底：
-// - 永远不向客户端返回错误堆栈/内部细节（防止信息泄露）
-// - 详细信息只写入服务端日志
+// - body-parser 等中间件的 4xx 错误（413 体积超限 / 400 JSON 畸形）透传状态码
+// - 5xx 永不向客户端返回堆栈/内部细节，详细信息只写入服务端日志
 // eslint-disable-next-line no-unused-vars
 app.use((err, _req, res, _next) => {
-  console.error("[error]", err);
+  const status = err.status || err.statusCode || 500;
+  if (status >= 500) {
+    console.error("[error]", err);
+    if (res.headersSent) return;
+    return res.status(500).json({ error: "服务器内部错误，请稍后再试" });
+  }
   if (res.headersSent) return;
-  res.status(500).json({ error: "服务器内部错误，请稍后再试" });
+  // 4xx：body-parser 的消息是安全的（如 "request entity too large"）
+  res.status(status).json({ error: err.message || "请求无效" });
 });
 
 // ---------- 启动 ----------
