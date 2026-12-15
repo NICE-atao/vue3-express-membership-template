@@ -12,8 +12,9 @@ const ok = (name, cond, extra = "") => {
 };
 
 // 注册一个全新用户（含验证码流程），返回 token
+// 注：邮箱统一小写生成——服务端注册时会做小写规范化（防大小写变体刷号）
 async function registerFresh(prefix, ref) {
-  const email = `${prefix}_${Date.now().toString(36)}${Math.floor(Math.random() * 1e4)}@test.com`;
+  const email = `${prefix}_${Date.now().toString(36)}${Math.floor(Math.random() * 1e4)}@test.com`.toLowerCase();
   const send = await fetch(base + "/api/auth/send-code", {
     method: "POST", headers: J, body: JSON.stringify({ email }),
   }).then((r) => r.json());
