@@ -41,15 +41,30 @@ app.use((_req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "SAMEORIGIN");
   res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  // API 响应不应作为页面渲染：禁止一切资源加载与嵌入（前端页面由静态服务器另行配置 CSP）
+  res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'self'");
   next();
 });
 
 // ---------- 简单限流（内存版） ----------
 // ★ 多实例/生产部署建议换为 Redis 实现（如 express-rate-limit + rate-limit-redis）
 const rateBuckets = new Map();
+
+// 账号维度登录失败记录（防代理池撞库）。★ 必须有清理机制：
+// 否则攻击者用海量假邮箱撞登录接口 → Map 无限增长 → 内存耗尽（DoS）
+const loginFails = new Map(); // email -> { count, lockedUntil }
+const LOGIN_MAX_FAILS = 10;
+const LOGIN_LOCK_MS = 15 * 60_000;
+const LOGIN_FAILS_MAX_KEYS = 50_000; // 总量上限：超限直接清空（失败安全=暂时解除锁定）
+
 const rateSweep = setInterval(() => {
   const now = Date.now();
   for (const [k, v] of rateBuckets) if (v.resetAt <= now) rateBuckets.delete(k);
+  // 清理已过期的登录锁定记录
+  for (const [k, v] of loginFails) {
+    if (v.lockedUntil && v.lockedUntil <= now) loginFails.delete(k);
+  }
+  if (loginFails.size > LOGIN_FAILS_MAX_KEYS) loginFails.clear();
 }, 60_000);
 rateSweep.unref?.();
 
@@ -318,6 +333,9 @@ app.post(
 
   const existing = db.prepare("SELECT id FROM users WHERE email = ?").get(email);
   if (existing) {
+    // 计时均衡：已注册（快速返回 409）与新注册（含 scrypt 哈希，较慢）响应耗时一致，
+    // 防止攻击者通过测量注册接口耗时枚举哪些邮箱已注册
+    verifyPassword("timing-equalizer", DUMMY_HASH);
     return res.status(409).json({ error: "该邮箱已注册" });
   }
 
@@ -356,12 +374,9 @@ app.post(
 );
 
 // 登录
-// 账号维度失败锁定：同一邮箱连续失败 10 次锁 15 分钟，
-// 防止攻击者用代理池（大量不同 IP）对单一账号无限撞库。
+// 账号维度失败锁定逻辑见顶部 loginFails（含内存清理）：
+// 同一邮箱连续失败 10 次锁 15 分钟，防止代理池对单一账号无限撞库。
 // 注：仅对「真实存在的账号」计数，避免攻击者用错误密码锁死任意输入来 DoS。
-const loginFails = new Map(); // email -> { count, lockedUntil }
-const LOGIN_MAX_FAILS = 10;
-const LOGIN_LOCK_MS = 15 * 60_000;
 
 function loginLocked(email) {
   const rec = loginFails.get(email);
@@ -491,6 +506,9 @@ app.post(
       }
       if (DEV_CODE_ALLOWED) devCode = code; // 仅开发模式回显
       logAudit(req, "auth.forgot_code", email, null, email);
+    } else {
+      // 计时混淆：邮箱不存在时也施加随机延迟，模糊「存在 vs 不存在」的响应时间差异
+      await new Promise((r) => setTimeout(r, 150 + Math.random() * 300));
     }
 
     res.json({
@@ -601,7 +619,11 @@ app.post(
 );
 
 // 创建订单（需登录，可选优惠券）
-app.post("/api/orders", requireAuth, (req, res) => {
+app.post(
+  "/api/orders",
+  requireAuth,
+  rateLimit(60 * 60_000, 60, "ordercreate"),
+  (req, res) => {
   const { planId, couponCode } = req.body || {};
 
   const plan = db.prepare("SELECT * FROM plans WHERE id = ? AND active = 1").get(planId);
@@ -648,7 +670,8 @@ app.post("/api/orders", requireAuth, (req, res) => {
     amount,
     couponCode: usedCode,
   });
-});
+  }
+);
 
 // 我的订单（需登录）
 app.get("/api/orders/mine", requireAuth, (req, res) => {
@@ -1050,7 +1073,11 @@ app.put("/api/admin/settings", requireAdmin, (req, res) => {
   let updated = 0;
   for (const [key, value] of Object.entries(settings)) {
     if (SETTINGS_KEYS.includes(key)) {
-      upsert.run(key, String(value));
+      const v = String(value);
+      if (v.length > 2000) {
+        return res.status(400).json({ error: `设置项 ${key} 内容过长（上限 2000 字符）` });
+      }
+      upsert.run(key, v);
       updated++;
     }
   }
@@ -1682,6 +1709,39 @@ app.use((err, _req, res, _next) => {
   // 4xx：body-parser 的消息是安全的（如 "request entity too large"）
   res.status(status).json({ error: err.message || "请求无效" });
 });
+
+// ---------- 定期清理（防存储耗尽） ----------
+// 验证码表：已使用/过期超 1 天的记录定期删除（既是防表膨胀，也减少敏感数据滞留）
+function cleanupEmailCodes() {
+  try {
+    db.prepare(
+      "DELETE FROM email_codes WHERE consumed = 1 OR expires_at < datetime('now', '-1 day')"
+    ).run();
+  } catch (e) {
+    console.error("[cleanup] email_codes:", e.message);
+  }
+}
+cleanupEmailCodes();
+const codeCleanupTimer = setInterval(cleanupEmailCodes, 6 * 3600_000);
+codeCleanupTimer.unref?.();
+
+// 审计日志保留策略（可选）：设置 AUDIT_RETENTION_DAYS=90 则自动清理 90 天前的日志。
+// 默认不清理（审计日志只增不删）；长期运行的生产环境建议设置，防磁盘写满。
+const AUDIT_RETENTION_DAYS = parseInt(process.env.AUDIT_RETENTION_DAYS, 10);
+if (AUDIT_RETENTION_DAYS > 0) {
+  const cleanupAudit = () => {
+    try {
+      db.prepare("DELETE FROM audit_logs WHERE created_at < datetime('now', ?)").run(
+        `-${AUDIT_RETENTION_DAYS} days`
+      );
+    } catch (e) {
+      console.error("[cleanup] audit_logs:", e.message);
+    }
+  };
+  cleanupAudit();
+  const auditTimer = setInterval(cleanupAudit, 24 * 3600_000);
+  auditTimer.unref?.();
+}
 
 // ---------- 启动 ----------
 app.listen(PORT, () => {

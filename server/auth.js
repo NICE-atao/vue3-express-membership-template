@@ -13,11 +13,20 @@ import jwt from "jsonwebtoken";
 export const JWT_SECRET =
   process.env.JWT_SECRET || "jingling-dev-secret-change-me";
 
-if (process.env.NODE_ENV === "production" && !process.env.JWT_SECRET) {
-  console.error(
-    "[auth] 致命错误：生产环境必须设置环境变量 JWT_SECRET（随机长字符串），拒绝启动。"
-  );
-  process.exit(1);
+if (process.env.NODE_ENV === "production") {
+  if (!process.env.JWT_SECRET) {
+    console.error(
+      "[auth] 致命错误：生产环境必须设置环境变量 JWT_SECRET（随机长字符串），拒绝启动。"
+    );
+    process.exit(1);
+  }
+  // 弱密钥可被离线暴力破解（攻击者拿到任一 token 即可爆破签名密钥）
+  if (process.env.JWT_SECRET.length < 32) {
+    console.error(
+      "[auth] 致命错误：生产环境 JWT_SECRET 至少 32 位（建议 64 位以上随机字符串，可用 node -e \"console.log(require('crypto').randomBytes(48).toString('hex'))\" 生成），拒绝启动。"
+    );
+    process.exit(1);
+  }
 }
 
 const TOKEN_EXPIRES = "7d";

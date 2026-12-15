@@ -346,12 +346,132 @@ async function run3({ AH, U, UHdr }) {
   ok("K1 伪造 XFF 无法绕过 IP 限流", k429, k429 ? "第 35 次内触发 429" : "35 次伪造 IP 仍未触发");
 
   console.log(results.join("\n"));
-  console.log(process.exitCode ? "\n=== 全部批次存在失败项 ===" : "\n=== 深层审计全部通过 ===");
+  console.log(process.exitCode ? "\n=== 第三批（I-K）有失败项 ===" : "\n=== 第三批（I-K）全部通过 ===");
+  return { AH, U, UHdr };
+}
+
+// ================= 第四批：侧信道 / 污染 / 资源耗尽 =================
+async function run4({ AH, U, UHdr }) {
+  console.log("\n========== 第四批：侧信道 / 污染 / 资源耗尽 ==========\n");
+
+  // ===== L. 注册接口计时侧信道（已注册 409 vs 新注册 201 的耗时差 → 邮箱枚举）=====
+  // 用 admin 邮箱做「已注册」样本（发码→注册必得 409），新邮箱做「未注册」样本
+  const adminSend = await fetch(base + "/api/auth/send-code", {
+    method: "POST", headers: J, body: JSON.stringify({ email: "admin@example.com" }),
+  }).then((r) => r.json()).catch(() => ({}));
+
+  if (!adminSend.devCode) {
+    info("L1 注册计时侧信道", "跳过（admin 邮箱发码冷却中，重启后端后可测）");
+  } else {
+    const timeReg = async (email, code) => {
+      const t0 = process.hrtime.bigint();
+      const r = await fetch(base + "/api/auth/register", {
+        method: "POST", headers: J,
+        body: JSON.stringify({ email, password: "password123", code }),
+      });
+      const ms = Number(process.hrtime.bigint() - t0) / 1e6;
+      return { ms, status: r.status };
+    };
+    // 「已注册」样本只能测 1 次（验证码一次性，消费后再试走无 scrypt 的快速失败路径）
+    const eSample = (await timeReg("admin@example.com", adminSend.devCode)).ms;
+    const freshTimes = [];
+    for (let i = 0; i < 3; i++) {
+      const fe = `timing_${uid()}@test.com`.toLowerCase();
+      const fs_ = await fetch(base + "/api/auth/send-code", {
+        method: "POST", headers: J, body: JSON.stringify({ email: fe }),
+      }).then((r) => r.json());
+      freshTimes.push((await timeReg(fe, fs_.devCode)).ms);
+    }
+    // 取最小值作为新注册路径的稳定耗时（剔除首次 JIT 预热噪声）
+    const fMin = Math.min(...freshTimes);
+    // 判定：409 路径不应显著快于新注册路径（下限 0.2×，说明 scrypt 计时均衡生效）；
+    // 也不应显著慢于（上限 3×，说明没有额外开销）。修复前 409≈3ms vs 新注册≈60ms+ → ratio≈0.05 触发下限失败
+    const okLower = eSample > fMin * 0.2;
+    const okUpper = eSample < fMin * 3;
+    ok("L1 注册接口无计时侧信道（防邮箱枚举）", okLower && okUpper,
+      `已注册=${eSample.toFixed(1)}ms 新注册最小=${fMin.toFixed(1)}ms`);
+  }
+
+  // ===== M. 批量赋值（注册时塞 role=admin 能否提权）=====
+  const mEmail = `mass_${uid()}@test.com`.toLowerCase();
+  const mSend = await fetch(base + "/api/auth/send-code", {
+    method: "POST", headers: J, body: JSON.stringify({ email: mEmail }),
+  }).then((r) => r.json());
+  const mReg = await fetch(base + "/api/auth/register", {
+    method: "POST", headers: J,
+    body: JSON.stringify({ email: mEmail, password: "password123", code: mSend.devCode, role: "admin", id: 1 }),
+  });
+  const mBody = await mReg.json().catch(() => ({}));
+  const roleInjected = mReg.status === 201 && mBody.user?.role === "admin";
+  ok("M1 注册批量赋值 role/id 注入无效", !roleInjected,
+    mReg.status === 201 ? `响应 role=${mBody.user?.role}` : `status=${mReg.status}`);
+
+  // ===== N. 深层 JSON 嵌套 DoS =====
+  const deep = "[".repeat(90000) + "]".repeat(90000); // ~180KB < 200kb 限制
+  let nAlive = true;
+  try {
+    await fetch(base + "/api/auth/login", {
+      method: "POST", headers: J, body: deep,
+    });
+  } catch { nAlive = false; }
+  const health = await fetch(base + "/api/health").then((r) => r.ok).catch(() => false);
+  ok("N1 深层嵌套 JSON 不击垮服务", nAlive && health);
+
+  // ===== O. 原型污染探测 =====
+  for (const payload of ['{"__proto__":{"polluted":true}}', '{"constructor":{"prototype":{"polluted2":1}}}']) {
+    try {
+      await fetch(base + "/api/auth/login", { method: "POST", headers: J, body: payload });
+    } catch { /* ignore */ }
+  }
+  const oHealth = await fetch(base + "/api/health").then((r) => r.ok).catch(() => false);
+  const oSettings = await fetch(base + "/api/settings").then((r) => r.json()).catch(() => null);
+  ok("O1 原型污染载荷无效且服务正常", oHealth && !!oSettings && !("polluted" in (oSettings.settings || {})));
+
+  // ===== P. 设置项超长值（前台撑爆 / 存储滥用）=====
+  const pLong = await fetch(base + "/api/admin/settings", {
+    method: "PUT", headers: AH,
+    body: JSON.stringify({ settings: { notice: "x".repeat(3000) } }),
+  });
+  ok("P1 设置项超长被拒 400", pLong.status === 400, `status=${pLong.status}`);
+  const pOrig = await fetch(base + "/api/admin/settings", { headers: AH }).then((r) => r.json());
+  const pOk = await fetch(base + "/api/admin/settings", {
+    method: "PUT", headers: AH,
+    body: JSON.stringify({ settings: { notice: "安全审计临时值" } }),
+  });
+  ok("P2 正常长度设置可写入", pOk.ok);
+  // 还原
+  await fetch(base + "/api/admin/settings", {
+    method: "PUT", headers: AH,
+    body: JSON.stringify({ settings: { notice: pOrig.settings?.notice || "" } }),
+  });
+
+  // ===== Q. HTTP 参数污染 =====
+  const qRes = await fetch(base + "/api/admin/users?page=1&page=2&limit=5&limit=99999", { headers: AH });
+  const qData = await qRes.json().catch(() => ({}));
+  ok("Q1 重复查询参数不导致异常", qRes.status === 200 && Array.isArray(qData.users));
+
+  // ===== R. CSP 头 =====
+  const rRes = await fetch(base + "/api/health");
+  const csp = rRes.headers.get("content-security-policy") || "";
+  ok("R1 API 响应带 CSP 头", csp.includes("default-src 'none'"));
+
+  // ===== S. 生产环境弱密钥拒绝启动 =====
+  const serverDir = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "server");
+  const weakEnv = { ...process.env, NODE_ENV: "production", JWT_SECRET: "short123" };
+  const weakRun = spawnSync(process.execPath, ["--no-warnings", "index.js"], {
+    cwd: serverDir, env: weakEnv, timeout: 8000, encoding: "utf8",
+  });
+  const weakOut = (weakRun.stdout || "") + (weakRun.stderr || "");
+  ok("S1 生产环境弱密钥（<32位）拒绝启动", weakRun.status !== 0 && /32/.test(weakOut));
+
+  console.log(results.join("\n"));
+  console.log(process.exitCode ? "\n=== 全部批次存在失败项 ===" : "\n=== 深层审计全部通过（含第四批）===");
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   run()
     .then(run2)
     .then(run3)
+    .then(run4)
     .catch((e) => { console.error("审计脚本异常:", e.message); process.exitCode = 1; });
 }
