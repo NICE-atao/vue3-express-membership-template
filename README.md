@@ -79,6 +79,8 @@ npm run dev
 然后访问 **http://localhost:5173**
 
 > 前端 `/api` 请求会通过 Vite 代理自动转发到后端 `http://localhost:3001`，无需额外配置跨域。
+>
+> 可选：把根目录 `.env.example` 复制为 `.env` 并按需修改（后端启动脚本会自动加载，不配置也能以开发模式运行）。
 
 ## 功能清单
 
@@ -131,6 +133,9 @@ npm run dev
 | POST | `/api/auth/send-code` | 发送注册验证码 `{email}` | 否 |
 | POST | `/api/auth/register` | 注册 `{email, password, code, ref?}` | 否 |
 | POST | `/api/auth/login` | 登录 `{email, password}` | 否 |
+| POST | `/api/auth/change-password` | 修改密码 `{currentPassword, newPassword}` | 是 |
+| POST | `/api/auth/forgot-code` | 发送重置验证码 `{email}`（防枚举：始终返回成功） | 否 |
+| POST | `/api/auth/reset-password` | 重置密码 `{email, code, newPassword}` | 否 |
 | GET | `/api/auth/me` | 当前用户信息（含角色） | 是 |
 | GET | `/api/plans` | 套餐列表 | 否 |
 | GET | `/api/settings` | 站点设置 | 否 |
@@ -230,6 +235,7 @@ cd server && npm start
 | `JWT_SECRET` | JWT 签名密钥 | 开发默认值（生产必改） |
 | `PORT` | 后端端口 | 3001 |
 | `ADMIN_EMAIL` / `ADMIN_PASSWORD` | 初始管理员账号 | admin@example.com / admin123456 |
+| `CORS_ORIGIN` | 跨域白名单（逗号分隔） | 留空 = 全部放行（仅开发用） |
 | `REFERRAL_RATE` | 返佣比例 | 0.1（10%） |
 | `EMAIL_CODE_DISABLED` | 设为 1 关闭注册验证码 | 关闭（即需要验证码） |
 | `SMTP_HOST` 等 | 邮件发信配置（见 `server/mailer.js` 头部注释） | 未配置 = 开发模式 |
