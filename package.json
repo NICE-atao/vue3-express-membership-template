@@ -1,0 +1,21 @@
+{
+  "name": "jingling-site",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "精靈學院 RioLU.443 官网 - Vue 3 + Vite 工程化版本",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "test": "node tests/run-all.mjs"
+  },
+  "dependencies": {
+    "vue": "^3.5.13",
+    "vue-router": "^4.6.5"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.1",
+    "vite": "^6.0.7"
+  }
+}

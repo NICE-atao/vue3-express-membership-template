@@ -1,0 +1,17 @@
+{
+  "name": "jingling-server",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "精靈學院官网后端 API - 用户/套餐/订单/支付",
+  "scripts": {
+    "start": "node --env-file-if-exists=../.env index.js",
+    "dev": "node --watch --env-file-if-exists=../.env index.js"
+  },
+  "dependencies": {
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "nodemailer": "^10.6.7"
+  }
+}
